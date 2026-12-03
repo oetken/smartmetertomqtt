@@ -37,7 +37,7 @@ public:
     explicit SmartMeterToMqtt(const QString &settingsFileName);
     bool addMessageSource(IMessageSource * messageSource);
     bool setup();
-    bool setupClient(QString hostname, uint16_t port, QString user, QString password, QString clientId = "", uint32_t keepAliveTime = 10);
+    bool setupClient(QString hostname, uint16_t port, QString user, QString password, QString clientId = "", uint32_t keepAliveTime = 60);
     bool publishMqttMessage(QString topic, QVariant message, bool retain = true);
     bool publishHaDiscovery(const QString &stateTopic, const QString &entityId,
                             const QString &deviceId, const QString &deviceName,
@@ -45,6 +45,8 @@ public:
     bool getMessageSources();
 private:
     bool getFilters(QJsonArray &messageFilters, IMessageSource *filters);
+    void scheduleReconnect();
+    void attemptReconnect();
 
     SmartMeterSettings m_settings;
     QString m_filename = "/home/z001131e/.config/SmartHomeTools/SmartMeterToMqtt.json";
@@ -53,9 +55,12 @@ private:
     QTimer m_timer;
     QTimer m_keepAliveSendTimer;
     QTimer m_keepAliveTimer;
+    QTimer m_reconnectTimer;
+    int m_reconnectDelayMs = 5000;
 protected slots:
     void updateLogStateChange(QMqttClient::ClientState state);
     void brokerDisconnected();
+    void brokerErrorChanged(QMqttClient::ClientError error);
     void timerTimedout();
     void messageReceived(QString topic, QVariant message);
     void entityDiscovered(QString stateTopic, QString entityId, QString deviceId, QString deviceName, QString sourceType);

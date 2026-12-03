@@ -148,11 +148,11 @@ int32_t MessageSourceMbusSerial::poll() {
     char *xml_result;
     mbus_frame reply;
     mbus_frame_data reply_data;
-    memset((void *) &reply, 0, sizeof(mbus_frame));
-    memset((void *) &reply_data, 0, sizeof(mbus_frame_data));
-
     for(auto & addressQString : m_addresses)
     {
+        memset((void *) &reply, 0, sizeof(mbus_frame));
+        memset((void *) &reply_data, 0, sizeof(mbus_frame_data));
+
         // enforce the inter-transaction gap on the shared bus
         if (g_lastBusUseMs) {
             qint64 since = QDateTime::currentMSecsSinceEpoch() - g_lastBusUseMs;
@@ -251,6 +251,10 @@ int32_t MessageSourceMbusSerial::poll() {
         if ((xml_result = mbus_frame_data_xml(&reply_data)) == NULL)
         {
             qCritical() << "Failed to generate XML representation of MBUS frame:" << mbus_error_str();
+            if (reply_data.data_var.record) {
+                mbus_data_record_free(reply_data.data_var.record);
+                reply_data.data_var.record = nullptr;
+            }
             continue;
         }
         handleXmlData(xml_result);
@@ -261,6 +265,7 @@ int32_t MessageSourceMbusSerial::poll() {
         if (reply_data.data_var.record)
         {
             mbus_data_record_free(reply_data.data_var.record); // free's up the whole list
+            reply_data.data_var.record = nullptr;
         }
     }
     return 0;

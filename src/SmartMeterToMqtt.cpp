@@ -72,12 +72,17 @@ bool SmartMeterToMqtt::setup() {
         qCritical() << "ClientId must be supplied!";
         return false;
     }
+    uint32_t keepAliveSec = 60;
+    auto keepAliveVal = mqtt[QLatin1String("keepAliveSec")];
+    if(!keepAliveVal.isNull() && !keepAliveVal.isUndefined() && keepAliveVal.toInt() >= 10)
+        keepAliveSec = static_cast<uint32_t>(keepAliveVal.toInt());
     if(!setupClient(
             hostname.toString(),
             port.toInt(),
             user.toString(),
             password.toString(),
-            clientid.toString()
+            clientid.toString(),
+            keepAliveSec
     )){
         qCritical() << "Failed to setup MQTT client!";
         return false;
@@ -242,7 +247,7 @@ bool SmartMeterToMqtt::setupClient(QString hostname, uint16_t port, QString user
     m_client->setClientId(clientId);
     // Setup keep alive
 #if QT_VERSION >= QT_VERSION_CHECK(5, 14, 0)
-    //m_client->setAutoKeepAlive(true);
+    m_client->setAutoKeepAlive(true);
 #else
     m_keepAliveSendTimer.setInterval(keepAliveTime * 1000);
     connect(&m_keepAliveSendTimer, &QTimer::timeout, [this](){
@@ -252,21 +257,32 @@ bool SmartMeterToMqtt::setupClient(QString hostname, uint16_t port, QString user
     });
     m_keepAliveSendTimer.start();
 #endif
-    // Keep alive timeout
-    m_keepAliveTimer.setInterval(keepAliveTime * 3 * 1000);
-    connect(&m_keepAliveTimer, &QTimer::timeout, [this](){
-        // Keep alive timer is only timedout if no ping reponse received from server
-        // Try to reconnect.
-        m_client->connectToHost();
+
+    // Backoff reconnect timer (never call connectToHost() synchronously from disconnected)
+    m_reconnectTimer.setSingleShot(true);
+    connect(&m_reconnectTimer, &QTimer::timeout, this, &SmartMeterToMqtt::attemptReconnect);
+
+    // Keep alive watchdog: if no PINGRESP arrives within 2*keepAlive + 15s (or the
+    // client is stuck in Connecting on a half-open TCP socket), abort via
+    // disconnectFromHost() so connectToHost() is not silently ignored as a no-op.
+    m_keepAliveTimer.setInterval(static_cast<int>((keepAliveTime * 2 + 15) * 1000));
+    connect(&m_keepAliveTimer, &QTimer::timeout, this, [this](){
+        qWarning() << "MQTT keepalive timeout (state=" << m_client->state()
+                   << ", error=" << m_client->error() << ") - forcing reconnect";
+        if (m_client->state() != QMqttClient::Disconnected) {
+            m_client->disconnectFromHost();
+        }
+        scheduleReconnect();
     });
     connect(m_client, &QMqttClient::stateChanged, this, &SmartMeterToMqtt::updateLogStateChange);
     connect(m_client, &QMqttClient::disconnected, this, &SmartMeterToMqtt::brokerDisconnected);
+    connect(m_client, &QMqttClient::errorChanged, this, &SmartMeterToMqtt::brokerErrorChanged);
     connect(m_client, &QMqttClient::pingResponseReceived, this, [this]() {
         const QString content = QDateTime::currentDateTime().toString()
                                 + QLatin1String(" PingResponse")
                                 + QLatin1Char('\n');
         qDebug() << content;
-        // Restart keep alive timer
+        // Restart keep alive watchdog
         m_keepAliveTimer.start();
     });
     // Not used but we can just print it in case anyone wants to test stuff
@@ -289,6 +305,9 @@ bool SmartMeterToMqtt::setupClient(QString hostname, uint16_t port, QString user
 
 
 bool SmartMeterToMqtt::publishMqttMessage(QString topic, QVariant message, bool retain) {
+    if (!m_client || m_client->state() != QMqttClient::Connected) {
+        return false;
+    }
     QString messageString = QString();
     if (message.typeId() == QMetaType::Double){
         messageString = QString("%1").arg(message.value<double>(), 0, 'g', 12);
@@ -296,21 +315,64 @@ bool SmartMeterToMqtt::publishMqttMessage(QString topic, QVariant message, bool 
         messageString = message.toString();
     }
     qDebug() << "Sending" << topic << messageString;
-    return (m_client->publish(topic, messageString.toUtf8(), 0, retain) == -1);
+    return (m_client->publish(topic, messageString.toUtf8(), 0, retain) != -1);
 }
 
 void SmartMeterToMqtt::updateLogStateChange(QMqttClient::ClientState state) {
-    if(state == QMqttClient::ClientState::Disconnected)
-        qDebug() << "MQTT Disconnected!";
-    if(state == QMqttClient::ClientState::Connecting)
+    if(state == QMqttClient::ClientState::Disconnected) {
+        qWarning() << "MQTT Disconnected!";
+    } else if(state == QMqttClient::ClientState::Connecting) {
         qDebug() << "MQTT Connecting!";
-    if(state == QMqttClient::ClientState::Connected)
-        qDebug() << "MQTT Connected!";
+    } else if(state == QMqttClient::ClientState::Connected) {
+        qInfo() << "MQTT Connected to" << m_client->hostname() << ":" << m_client->port();
+        m_reconnectDelayMs = 5000;
+        m_reconnectTimer.stop();
+        m_keepAliveTimer.start();
+    }
+}
+
+void SmartMeterToMqtt::scheduleReconnect() {
+    if (!m_client || m_client->state() == QMqttClient::Connected) {
+        return;
+    }
+    if (m_reconnectTimer.isActive()) {
+        return;
+    }
+    qWarning() << "Scheduling MQTT reconnect in" << (m_reconnectDelayMs / 1000) << "s";
+    m_reconnectTimer.start(m_reconnectDelayMs);
+    m_reconnectDelayMs = qMin(m_reconnectDelayMs * 2, 30000);
+}
+
+void SmartMeterToMqtt::attemptReconnect() {
+    if (!m_client || m_client->state() == QMqttClient::Connected) {
+        return;
+    }
+    if (m_client->state() != QMqttClient::Disconnected) {
+        // Abort stuck Connecting socket and retry shortly once it transitions to Disconnected
+        qWarning() << "MQTT still in state" << m_client->state() << "- aborting before reconnect";
+        m_client->disconnectFromHost();
+        m_reconnectTimer.start(2000);
+        return;
+    }
+    qInfo() << "Attempting MQTT reconnect to" << m_client->hostname() << ":" << m_client->port();
+    m_client->connectToHost();
+    m_keepAliveTimer.start();
 }
 
 void SmartMeterToMqtt::brokerDisconnected() {
-    qDebug() << "MQTT Disconnected!";
-    m_client->connectToHost();
+    qWarning() << "MQTT broker disconnected (error=" << m_client->error() << ")";
+    scheduleReconnect();
+}
+
+void SmartMeterToMqtt::brokerErrorChanged(QMqttClient::ClientError error) {
+    if (error == QMqttClient::NoError) {
+        return;
+    }
+    qWarning() << "MQTT client error:" << error;
+    if (m_client->state() != QMqttClient::Disconnected) {
+        m_client->disconnectFromHost();
+    }
+    scheduleReconnect();
 }
 
 void SmartMeterToMqtt::timerTimedout() {
@@ -361,7 +423,10 @@ bool SmartMeterToMqtt::publishHaDiscovery(const QString &stateTopic, const QStri
     payload["state_topic"] = stateTopic;
     payload["device"]      = device;
 
+    if (!m_client || m_client->state() != QMqttClient::Connected) {
+        return false;
+    }
     QByteArray payloadBytes = QJsonDocument(payload).toJson(QJsonDocument::Compact);
     qDebug() << "Publishing HA discovery:" << discoveryTopic;
-    return (m_client->publish(discoveryTopic, payloadBytes, 0, true) == -1);
+    return (m_client->publish(discoveryTopic, payloadBytes, 0, true) != -1);
 }

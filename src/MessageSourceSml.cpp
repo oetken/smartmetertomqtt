@@ -111,8 +111,11 @@ void MessageSourceSml::handleReadReady()
         {
     	    qDebug() << "Found end pattern";
             sml_file *file = sml_file_parse((unsigned char*)(readData_.constData()) + sizeof(startPattern_), index - sizeof(startPattern_));
+            if (!file) {
+                readData_.remove(0, index + sizeof(endPattern_));
+                return;
+            }
             int i = 0;
-            QVariant value;
 
             // data received, restart watchdog
             if (file->messages_len > 0){
@@ -120,25 +123,35 @@ void MessageSourceSml::handleReadReady()
             }
             
             for (i = 0; i < file->messages_len; i++) {
-                sml_message *message = file->messages[i];
+                sml_message *message = file->messages ? file->messages[i] : nullptr;
+                if (!message || !message->message_body || !message->message_body->tag || !message->message_body->data) {
+                    continue;
+                }
                 if (*message->message_body->tag == SML_MESSAGE_GET_LIST_RESPONSE) {
                    sml_list *entry;
                    sml_get_list_response *body;
                    body = (sml_get_list_response *) message->message_body->data;
                    for (entry = body->val_list; entry != NULL; entry = entry->next) {
+                      if (!entry->obj_name || !entry->obj_name->str || !entry->value) {
+                          continue;
+                      }
                       ObisCode obis = ObisCode(entry->obj_name);
+                      QVariant value;
                       QString str = QString();
                       QTextStream vs(&str);
                       switch (entry->value->type) {
                          // Octet String (exact decoding depends on datapoint...)
                          case 0x00: 
                          {
+                            if (!entry->value->data.bytes || !entry->value->data.bytes->str) {
+                                break;
+                            }
                             bool doASCII = true;
                             int j;
                             
                             // check if all values are valid printable characters
                             for (j = 0; j < entry->value->data.bytes->len; j++) {
-                                if (!(entry->value->data.bytes->str[j] >= char('0') && entry->value->data.bytes->str[0] <= char('z'))){
+                                if (!(entry->value->data.bytes->str[j] >= char('0') && entry->value->data.bytes->str[j] <= char('z'))){
                                     doASCII = false;
                                 }
                             }
@@ -156,24 +169,27 @@ void MessageSourceSml::handleReadReady()
                          }
 
                          // Boolean
-                         case 0x40: value.setValue<bool>(*entry->value->data.boolean); break;
+                         case 0x40: if (entry->value->data.boolean) value.setValue<bool>(*entry->value->data.boolean); break;
 
                          // Signed Integers
-                         case 0x51: value.setValue<double>(*entry->value->data.int8);  break;
-                         case 0x52: value.setValue<double>(*entry->value->data.int16); break;
-                         case 0x54: value.setValue<double>(*entry->value->data.int32); break;
-                         case 0x58: value.setValue<double>(*entry->value->data.int64); break;
+                         case 0x51: if (entry->value->data.int8)  value.setValue<double>(*entry->value->data.int8);  break;
+                         case 0x52: if (entry->value->data.int16) value.setValue<double>(*entry->value->data.int16); break;
+                         case 0x54: if (entry->value->data.int32) value.setValue<double>(*entry->value->data.int32); break;
+                         case 0x58: if (entry->value->data.int64) value.setValue<double>(*entry->value->data.int64); break;
 
                          // Unsigned Integers
-                         case 0x61: value.setValue<double>(*entry->value->data.uint8);  break;
-                         case 0x62: value.setValue<double>(*entry->value->data.uint16); break;
-                         case 0x64: value.setValue<double>(*entry->value->data.uint32); break;
-                         case 0x68: value.setValue<double>(*entry->value->data.uint64); break;
+                         case 0x61: if (entry->value->data.uint8)  value.setValue<double>(*entry->value->data.uint8);  break;
+                         case 0x62: if (entry->value->data.uint16) value.setValue<double>(*entry->value->data.uint16); break;
+                         case 0x64: if (entry->value->data.uint32) value.setValue<double>(*entry->value->data.uint32); break;
+                         case 0x68: if (entry->value->data.uint64) value.setValue<double>(*entry->value->data.uint64); break;
 
                          // Should never be reached
                          default:
                             vs << "Unkown type: " << Qt::hex << Qt::showbase << entry->value->type;
                             value.setValue(str);
+                      }
+                      if (value.isNull()) {
+                          continue;
                       }
                       if (value.typeId() == QMetaType::Double){
                         double val = value.value<double>();
@@ -239,12 +255,18 @@ void MessageSourceSml::handleReadReady()
                    }
                 }
             }
+            sml_file_free(file);
             readData_.remove(0, index + sizeof(endPattern_));
+        } else if (readData_.length() > 65536) {
+            // Prevent unbounded growth if a start pattern is followed by garbage without an end pattern
+            readData_.clear();
         }
     }
     else
     {
-        readData_.remove(0, readData_.length() - sizeof(startPattern_));
+        if (readData_.length() > static_cast<qsizetype>(sizeof(startPattern_))) {
+            readData_.remove(0, readData_.length() - static_cast<qsizetype>(sizeof(startPattern_)));
+        }
     }
 }
 
