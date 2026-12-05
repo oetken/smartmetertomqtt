@@ -129,7 +129,27 @@ jobs:
         run: |
           set -e
           mkdir -p release
-          find dist -name '*.deb' -exec cp {} release/ \;
+          for dir in dist/debs-amd64 dist/debs-arm64 dist/debs-armv7; do
+            [ -d "$dir" ] && find "$dir" -name '*.deb' -exec cp {} release/ \;
+          done
+          # Rename Raspbian ARMv6 debs so they never collide with Debian ARMv7 *_armhf.deb
+          if [ -d dist/debs-armv6 ]; then
+            for f in dist/debs-armv6/*.deb; do
+              base=$(basename "$f")
+              case "$base" in
+                *_armhf.deb) dest="${base%_armhf.deb}_armv6.deb" ;;
+                *) dest="${base%.deb}_armv6.deb" ;;
+              esac
+              cp "$f" "release/$dest"
+            done
+          fi
+          # Verify ARMv6 package in release/ is genuinely ARMv6 (not ARMv7)
+          v6deb=$(ls release/smartmetertomqtt_*_armv6.deb | head -1)
+          dpkg-deb -x "$v6deb" /tmp/verify-release-v6
+          if readelf -A /tmp/verify-release-v6/usr/bin/SmartMeterToMqtt | grep -q "Tag_CPU_arch: v7"; then
+            echo "::error::release ARMv6 deb is ARMv7!"
+            exit 1
+          fi
           cd release
           sha256sum ./*.deb > SHA256SUMS
           ls -l
